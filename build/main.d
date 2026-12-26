@@ -1,4 +1,4 @@
-main.o: C:/Users/giuse/Desktop/LoopingStation/source/main.cpp \
+main.o: C:/Users/giuse/Documents/GitHub/Looper3DS/source/main.cpp \
  C:/devkitPro/libctru/include/3ds.h \
  C:/devkitPro/libctru/include/3ds/types.h \
  C:/devkitPro/libctru/include/3ds/result.h \

@@ -263,11 +263,6 @@ void update_master_mix(
     size_t buf_size)
 {
 
-    memset(
-        play_buffer,
-        0,
-        buf_size);
-
     for (
         size_t i = 0;
         i < total_samples;
@@ -1152,6 +1147,14 @@ int main()
     bool isRecording =
         false;
 
+    // Punto del loop in cui è partita la registrazione.
+    size_t recStartSample =
+        0;
+
+    // true se al momento del REC c'era già audio in play.
+    bool recWhilePlaying =
+        false;
+
     int recordingTrack =
         -1;
 
@@ -1461,35 +1464,32 @@ int main()
                                     startResult))
                             {
 
+                                recWhilePlaying =
+                                    false;
+
+                                for (
+                                    int t = 0;
+                                    t < NUM_TRACKS;
+                                    t++)
+                                {
+
+                                    if (tracks[t].active)
+                                        recWhilePlaying = true;
+                                }
+
+                                // Se c'è già audio ci si aggancia al
+                                // punto attuale del loop, altrimenti da 0.
+
+                                recStartSample =
+                                    recWhilePlaying
+                                        ? ndspChnGetSamplePos(0) % total_samples
+                                        : 0;
+
                                 recordingTrack =
                                     selectedTrack;
 
                                 isRecording =
                                     true;
-
-                                // Cancella vecchia registrazione
-                                // di questa traccia.
-
-                                memset(
-                                    tracks[recordingTrack].buffer,
-                                    0,
-                                    active_buf_size);
-
-                                tracks[recordingTrack].active =
-                                    false;
-
-                                tracks[recordingTrack].peak =
-                                    0;
-
-                                // Rimuove la vecchia traccia
-                                // dal master SENZA reset NDSP.
-
-                                update_master_mix(
-                                    tracks,
-                                    masterVolume,
-                                    play_buffer,
-                                    total_samples,
-                                    active_buf_size);
                             }
                         }
 
@@ -1532,8 +1532,22 @@ int main()
                                 i++)
                             {
 
-                                tracks[recordingTrack].buffer[i] =
+                                size_t pos =
+                                    (recStartSample + i) %
+                                    total_samples;
+
+                                int32_t sample =
+                                    (int32_t)tracks[recordingTrack].buffer[pos] +
                                     mic_ptr[i];
+
+                                if (sample > 32767)
+                                    sample = 32767;
+
+                                if (sample < -32768)
+                                    sample = -32768;
+
+                                tracks[recordingTrack].buffer[pos] =
+                                    (int16_t)sample;
                             }
 
                             // =====================================
@@ -1564,14 +1578,19 @@ int main()
                             // PLAYBACK
                             // =====================================
 
-                            update_ndsp(
-                                play_buffer,
-                                total_samples);
+                            if (
+                                !recWhilePlaying)
+                            {
 
-                            // Riallinea la timeline al playback.
+                                update_ndsp(
+                                    play_buffer,
+                                    total_samples);
 
-                            globalStartTime =
-                                osGetTime();
+                                // Riallinea la timeline al playback.
+
+                                globalStartTime =
+                                    osGetTime();
+                            }
 
                             recordingTrack =
                                 -1;
@@ -1834,7 +1853,7 @@ int main()
 
             drawText(
                 textBuf,
-                "LOOPING STATION V93",
+                "LOOPING STATION V94",
                 88,
                 60,
                 0.75f,
