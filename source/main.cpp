@@ -6,6 +6,7 @@
 #include <malloc.h>
 #include <cstring>
 #include <cmath>
+#include <sys/stat.h>
 
 #define SAMPLE_RATE 16360
 #define MAX_SECONDS 15
@@ -15,6 +16,10 @@
 
 #define NUM_TRACKS 4
 #define MAX_VOLUME 120
+
+#define NUM_SLOTS 5
+#define SAVE_DIR "sdmc:/3ds/looper3ds"
+#define SAVE_VERSION 1
 
 // ============================================================
 // INDICI UI.T3S
@@ -688,7 +693,8 @@ void drawTop(
     bool isRecording,
     int recordingTrack,
 
-    float vu)
+    float vu,
+    bool showSelection)
 {
 
     drawImage(
@@ -730,9 +736,12 @@ void drawTop(
 
     // Selezione
 
-    drawTopSelection(
-        selectedTrack,
-        selectedControl);
+    if (showSelection)
+    {
+        drawTopSelection(
+            selectedTrack,
+            selectedControl);
+    }
 
     // VU
 
@@ -836,6 +845,263 @@ void drawBottom(
 
                 0.9f);
         }
+    }
+}
+
+// ============================================================
+// SALVATAGGIO
+//
+// File .lps: intestazione + campioni PCM16 delle tracce attive.
+// ============================================================
+
+typedef struct
+{
+    int32_t active;
+    int32_t volume;
+    int32_t speedState;
+} SavedTrack;
+
+typedef struct
+{
+    char magic[4];
+    uint32_t version;
+    uint32_t sampleRate;
+    uint32_t totalSamples;
+    int32_t masterVolume;
+    SavedTrack tracks[NUM_TRACKS];
+} SaveHeader;
+
+// Dove si trova il cursore nel pannello File.
+enum FileFocus
+{
+    FOCUS_TRACKS = 0,
+    FOCUS_ICONS,
+    FOCUS_SLOTS
+};
+
+enum FileAction
+{
+    FILE_SAVE = 0,
+    FILE_NEW,
+    FILE_OPEN
+};
+
+void slotPath(
+    char *path,
+    size_t size,
+    int slot,
+    const char *extension)
+{
+    snprintf(path, size, SAVE_DIR "/loop%d.%s", slot + 1, extension);
+}
+
+bool slotExists(int slot)
+{
+    char path[64];
+    slotPath(path, sizeof(path), slot, "lps");
+
+    struct stat info;
+    return stat(path, &info) == 0;
+}
+
+bool saveLoop(
+    int slot,
+    Track *tracks,
+    int masterVolume,
+    size_t total_samples)
+{
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(SAVE_DIR, 0777);
+
+    // Scrive prima un file temporaneo: se qualcosa va storto
+    // il salvataggio precedente resta intatto.
+
+    char tmpPath[64];
+    char path[64];
+    slotPath(tmpPath, sizeof(tmpPath), slot, "tmp");
+    slotPath(path, sizeof(path), slot, "lps");
+
+    FILE *file = fopen(tmpPath, "wb");
+
+    if (!file)
+        return false;
+
+    SaveHeader header;
+    memset(&header, 0, sizeof(header));
+    memcpy(header.magic, "LP3D", 4);
+    header.version = SAVE_VERSION;
+    header.sampleRate = SAMPLE_RATE;
+    header.totalSamples = total_samples;
+    header.masterVolume = masterVolume;
+
+    for (int t = 0; t < NUM_TRACKS; t++)
+    {
+        header.tracks[t].active = tracks[t].active;
+        header.tracks[t].volume = tracks[t].volume;
+        header.tracks[t].speedState = tracks[t].speedState;
+    }
+
+    bool ok = fwrite(&header, sizeof(header), 1, file) == 1;
+
+    for (int t = 0; t < NUM_TRACKS && ok; t++)
+    {
+        if (tracks[t].active)
+        {
+            ok = fwrite(tracks[t].buffer, sizeof(int16_t), total_samples, file) == total_samples;
+        }
+    }
+
+    if (fclose(file) != 0)
+        ok = false;
+
+    if (ok)
+    {
+        remove(path);
+        ok = rename(tmpPath, path) == 0;
+    }
+    else
+    {
+        remove(tmpPath);
+    }
+
+    return ok;
+}
+
+int clampValue(int value, int low, int high)
+{
+    if (value < low)
+        return low;
+
+    if (value > high)
+        return high;
+
+    return value;
+}
+
+bool loadLoop(
+    int slot,
+    Track *tracks,
+    int *masterVolume,
+    size_t *total_samples,
+    size_t max_bytes)
+{
+    char path[64];
+    slotPath(path, sizeof(path), slot, "lps");
+
+    FILE *file = fopen(path, "rb");
+
+    if (!file)
+        return false;
+
+    // Controlla tutto PRIMA di toccare le tracce in memoria.
+
+    SaveHeader header;
+
+    bool ok =
+        fread(&header, sizeof(header), 1, file) == 1 &&
+        memcmp(header.magic, "LP3D", 4) == 0 &&
+        header.version == SAVE_VERSION &&
+        header.sampleRate == SAMPLE_RATE &&
+        header.totalSamples > 0 &&
+        header.totalSamples <= max_bytes / sizeof(int16_t);
+
+    if (ok)
+    {
+        long expected = sizeof(header);
+
+        for (int t = 0; t < NUM_TRACKS; t++)
+        {
+            if (header.tracks[t].active)
+                expected += header.totalSamples * sizeof(int16_t);
+        }
+
+        ok =
+            fseek(file, 0, SEEK_END) == 0 &&
+            ftell(file) == expected &&
+            fseek(file, sizeof(header), SEEK_SET) == 0;
+    }
+
+    if (!ok)
+    {
+        fclose(file);
+        return false;
+    }
+
+    // Ferma il playback prima di cambiare i dati.
+    ndspChnWaveBufClear(0);
+
+    for (int t = 0; t < NUM_TRACKS; t++)
+    {
+        memset(tracks[t].buffer, 0, MAX_BUF_SIZE);
+
+        tracks[t].active = header.tracks[t].active != 0;
+        tracks[t].volume = clampValue(header.tracks[t].volume, 0, MAX_VOLUME);
+        tracks[t].speedState = clampValue(header.tracks[t].speedState, 0, 2);
+        tracks[t].peak = 0;
+
+        if (tracks[t].active)
+        {
+            if (fread(tracks[t].buffer, sizeof(int16_t), header.totalSamples, file) != header.totalSamples)
+            {
+                // Errore di lettura: la traccia resta vuota.
+                memset(tracks[t].buffer, 0, MAX_BUF_SIZE);
+                tracks[t].active = false;
+            }
+            else
+            {
+                tracks[t].peak = calculate_peak(tracks[t].buffer, header.totalSamples);
+            }
+        }
+    }
+
+    fclose(file);
+
+    *masterVolume = clampValue(header.masterVolume, 0, MAX_VOLUME);
+    *total_samples = header.totalSamples;
+
+    return true;
+}
+
+// ============================================================
+// PANNELLO FILE (schermo superiore)
+// ============================================================
+
+void drawFilePanel(
+    FileFocus focus,
+    int action,
+    int slot,
+    bool waitingConfirm,
+    const bool *slotUsed)
+{
+    // Pallino accanto agli slot che contengono un salvataggio.
+    for (int i = 0; i < NUM_SLOTS; i++)
+    {
+        if (slotUsed[i])
+        {
+            C2D_DrawRectSolid(
+                366.0f, 135.0f + i * 12.2f, 0.5f,
+                3.0f, 3.0f,
+                C2D_Color32(235, 220, 180, 255));
+        }
+    }
+
+    if (focus == FOCUS_TRACKS)
+        return;
+
+    drawImage(IMG_SEL_SAVE, 285.0f, 113.0f + action * 22.0f, 0.8f);
+
+    if (focus == FOCUS_SLOTS)
+    {
+        C2D_DrawRectSolid(
+            321.0f, 132.0f + slot * 12.2f, 0.4f,
+            51.0f, 11.0f,
+            C2D_Color32(255, 220, 120, 90));
+    }
+
+    // LED acceso: premere di nuovo A per confermare.
+    if (waitingConfirm)
+    {
+        drawImage(IMG_REC_LED_TOP, 267.0f, 154.0f, 0.9f);
     }
 }
 
@@ -1164,6 +1430,31 @@ int main()
     float vuLevel =
         0.0f;
 
+    // Pannello File
+
+    FileFocus fileFocus =
+        FOCUS_TRACKS;
+
+    int fileAction =
+        FILE_SAVE;
+
+    int fileSlot =
+        0;
+
+    bool waitingConfirm =
+        false;
+
+    const char *fileMessage =
+        "";
+
+    u64 fileMessageTime =
+        0;
+
+    bool slotUsed[NUM_SLOTS];
+
+    for (int i = 0; i < NUM_SLOTS; i++)
+        slotUsed[i] = slotExists(i);
+
     // ========================================================
     // MAIN LOOP
     // ========================================================
@@ -1283,6 +1574,139 @@ int main()
             // =================================================
 
             if (
+                fileFocus != FOCUS_TRACKS)
+            {
+
+                const char *message = NULL;
+
+                if (kDown & (KEY_DUP | KEY_DDOWN))
+                {
+                    int step = (kDown & KEY_DUP) ? -1 : 1;
+
+                    if (fileFocus == FOCUS_ICONS)
+                        fileAction = clampValue(fileAction + step, FILE_SAVE, FILE_OPEN);
+                    else
+                        fileSlot = clampValue(fileSlot + step, 0, NUM_SLOTS - 1);
+
+                    waitingConfirm = false;
+                }
+
+                // B o sinistra: torna indietro di un passo.
+                if (kDown & (KEY_B | KEY_DLEFT))
+                {
+                    fileFocus = (fileFocus == FOCUS_SLOTS) ? FOCUS_ICONS : FOCUS_TRACKS;
+                    waitingConfirm = false;
+                }
+
+                else if (kDown & KEY_A)
+                {
+                    if (isRecording)
+                    {
+                        message = "Ferma prima il REC";
+                    }
+
+                    else if (fileFocus == FOCUS_ICONS && fileAction != FILE_NEW)
+                    {
+                        fileFocus = FOCUS_SLOTS;
+                    }
+
+                    // NUOVO: chiede conferma, poi torna alla scelta durata.
+                    else if (fileAction == FILE_NEW)
+                    {
+                        if (!waitingConfirm)
+                        {
+                            waitingConfirm = true;
+                            message = "A per cancellare tutto";
+                        }
+                        else
+                        {
+                            ndspChnWaveBufClear(0);
+
+                            for (int t = 0; t < NUM_TRACKS; t++)
+                            {
+                                memset(tracks[t].buffer, 0, MAX_BUF_SIZE);
+                                tracks[t].active = false;
+                                tracks[t].peak = 0;
+                                tracks[t].volume = 100;
+                                tracks[t].speedState = 1;
+                            }
+
+                            masterVolume = 100;
+                            vuLevel = 0.0f;
+                            selectedTrack = 0;
+                            selectedControl = CONTROL_REC;
+                            fileFocus = FOCUS_TRACKS;
+                            waitingConfirm = false;
+                            timerConfirmed = false;
+                        }
+                    }
+
+                    // SALVA: chiede conferma solo se lo slot è occupato.
+                    else if (fileAction == FILE_SAVE)
+                    {
+                        if (slotUsed[fileSlot] && !waitingConfirm)
+                        {
+                            waitingConfirm = true;
+                            message = "A per sovrascrivere";
+                        }
+                        else
+                        {
+                            bool ok = saveLoop(fileSlot, tracks, masterVolume, total_samples);
+
+                            slotUsed[fileSlot] = slotExists(fileSlot);
+                            message = ok ? "Salvato" : "Errore salvataggio";
+                            waitingConfirm = false;
+                        }
+                    }
+
+                    // APRI
+                    else
+                    {
+                        if (!slotUsed[fileSlot])
+                        {
+                            message = "Slot vuoto";
+                        }
+
+                        else if (loadLoop(fileSlot, tracks, &masterVolume, &total_samples, micDataSize))
+                        {
+                            active_buf_size = total_samples * sizeof(int16_t);
+
+                            selectedSeconds = clampValue(
+                                (total_samples + SAMPLE_RATE / 2) / SAMPLE_RATE,
+                                1,
+                                MAX_SECONDS);
+
+                            update_master_mix(
+                                tracks,
+                                masterVolume,
+                                play_buffer,
+                                total_samples,
+                                active_buf_size);
+
+                            update_ndsp(
+                                play_buffer,
+                                total_samples);
+
+                            globalStartTime = osGetTime();
+                            vuLevel = 0.0f;
+                            message = "Caricato";
+                        }
+
+                        else
+                        {
+                            message = "File non valido";
+                        }
+                    }
+                }
+
+                if (message)
+                {
+                    fileMessage = message;
+                    fileMessageTime = osGetTime();
+                }
+            }
+
+            else if (
                 editingSpeed)
             {
 
@@ -1368,6 +1792,13 @@ int main()
 
                         selectedTrack++;
                     }
+
+                    else
+                    {
+
+                        fileFocus =
+                            FOCUS_ICONS;
+                    }
                 }
 
                 // CONTROLLO
@@ -1409,8 +1840,9 @@ int main()
                 // =================================================
 
                 if (
-                    kDown &
-                    KEY_A)
+                    (kDown &
+                     KEY_A) &&
+                    fileFocus == FOCUS_TRACKS)
                 {
 
                     // =============================================
@@ -1845,7 +2277,30 @@ int main()
                 isRecording,
                 recordingTrack,
 
-                vuLevel);
+                vuLevel,
+                fileFocus == FOCUS_TRACKS);
+
+            drawFilePanel(
+                fileFocus,
+                fileAction,
+                fileSlot,
+                waitingConfirm,
+                slotUsed);
+
+            // Messaggio per 2 secondi.
+            if (
+                osGetTime() - fileMessageTime <
+                2000)
+            {
+
+                drawText(
+                    textBuf,
+                    fileMessage,
+                    262,
+                    208,
+                    0.45f,
+                    C2D_Color32(255, 255, 255, 255));
+            }
         }
 
         else
@@ -1853,7 +2308,7 @@ int main()
 
             drawText(
                 textBuf,
-                "LOOPING STATION V94",
+                "LOOPING STATION V95",
                 88,
                 60,
                 0.75f,
