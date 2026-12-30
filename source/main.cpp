@@ -7,6 +7,10 @@
 #include <cstring>
 #include <cmath>
 #include <sys/stat.h>
+#include <dirent.h>
+#include <string>
+#include <vector>
+#include <algorithm>
 
 #define SAMPLE_RATE 16360
 #define MAX_SECONDS 15
@@ -17,9 +21,19 @@
 #define NUM_TRACKS 4
 #define MAX_VOLUME 120
 
+// Posizione di partenza dei fader: sulla tacca chiara del master.
+#define DEFAULT_VOLUME 90
+
 #define NUM_SLOTS 5
 #define SAVE_DIR "sdmc:/3ds/looper3ds"
 #define SAVE_VERSION 1
+#define PATH_SIZE 256
+#define MAX_NAME_CHARS 24
+#define MAX_NAME_BYTES (MAX_NAME_CHARS * 4 + 1)
+#define VISIBLE_FOLDERS 8
+
+// Cartella di lavoro della sessione (si sceglie nella home).
+static std::string currentFolder;
 
 // ============================================================
 // INDICI UI.T3S
@@ -46,6 +60,8 @@ enum UIImage
 
     IMG_SEL_QUADRATO,
     IMG_SEL_SAVE,
+
+    IMG_HOME_BG,
 
     IMG_COUNT
 };
@@ -106,19 +122,19 @@ static const float CONTROL_SELECT_X[NUM_TRACKS] = {
 
 static const float SPEED_SPRITE_X[NUM_TRACKS] = {
 
-    5.0f,
-    64.0f,
-    125.0f,
-    188.0f};
+    14.0f,
+    73.0f,
+    134.0f,
+    197.0f};
 
 #define SEL_REC_Y 58.0f
 #define SEL_SPEED_Y 108.0f
 #define SEL_REV_Y 164.0f
 #define SEL_ERS_Y 186.0f
 
-#define SPEED_SPRITE_Y 97.0f
+#define SPEED_SPRITE_Y 110.0f
 
-#define REC_LED_TOP_Y 22.0f
+#define REC_LED_TOP_Y 50.0f
 
 // ============================================================
 // VU
@@ -133,8 +149,8 @@ static const float SPEED_SPRITE_X[NUM_TRACKS] = {
 #define VU_PIVOT_X 324.0f
 #define VU_PIVOT_Y 74.0f
 
-#define VU_CENTER_X 0.94f
-#define VU_CENTER_Y 0.97f
+#define VU_CENTER_X 0.97f
+#define VU_CENTER_Y 1.0f
 
 #define VU_MIN_ROTATION -18.0f
 #define VU_MAX_ROTATION 92.0f
@@ -727,7 +743,7 @@ void drawTop(
         drawImage(
             IMG_REC_LED_TOP,
 
-            CONTROL_SELECT_X[recordingTrack],
+            CONTROL_SELECT_X[recordingTrack] + 24.0f,
 
             REC_LED_TOP_Y,
 
@@ -786,10 +802,10 @@ void drawBottom(
             IMG_CURSORE,
 
             FADER_X[i] -
-                11.5f,
+                10.5f,
 
             y -
-                7.0f,
+                6.0f,
 
             0.6f);
     }
@@ -806,10 +822,10 @@ void drawBottom(
         IMG_CURSORE,
 
         FADER_X[4] -
-            11.5f,
+            10.5f,
 
         masterY -
-            7.0f,
+            6.0f,
 
         0.6f);
 
@@ -892,12 +908,12 @@ void slotPath(
     int slot,
     const char *extension)
 {
-    snprintf(path, size, SAVE_DIR "/loop%d.%s", slot + 1, extension);
+    snprintf(path, size, SAVE_DIR "/%s/loop%d.%s", currentFolder.c_str(), slot + 1, extension);
 }
 
 bool slotExists(int slot)
 {
-    char path[64];
+    char path[PATH_SIZE];
     slotPath(path, sizeof(path), slot, "lps");
 
     struct stat info;
@@ -912,12 +928,13 @@ bool saveLoop(
 {
     mkdir("sdmc:/3ds", 0777);
     mkdir(SAVE_DIR, 0777);
+    mkdir((std::string(SAVE_DIR "/") + currentFolder).c_str(), 0777);
 
     // Scrive prima un file temporaneo: se qualcosa va storto
     // il salvataggio precedente resta intatto.
 
-    char tmpPath[64];
-    char path[64];
+    char tmpPath[PATH_SIZE];
+    char path[PATH_SIZE];
     slotPath(tmpPath, sizeof(tmpPath), slot, "tmp");
     slotPath(path, sizeof(path), slot, "lps");
 
@@ -985,7 +1002,7 @@ bool loadLoop(
     size_t *total_samples,
     size_t max_bytes)
 {
-    char path[64];
+    char path[PATH_SIZE];
     slotPath(path, sizeof(path), slot, "lps");
 
     FILE *file = fopen(path, "rb");
@@ -1101,8 +1118,109 @@ void drawFilePanel(
     // LED acceso: premere di nuovo A per confermare.
     if (waitingConfirm)
     {
-        drawImage(IMG_REC_LED_TOP, 267.0f, 154.0f, 0.9f);
+        drawImage(IMG_REC_LED_TOP, 291.0f, 182.0f, 0.9f);
     }
+}
+
+// ============================================================
+// CARTELLE
+// ============================================================
+
+bool isFolder(const std::string &name)
+{
+    struct stat info;
+
+    return
+        stat((std::string(SAVE_DIR "/") + name).c_str(), &info) == 0 &&
+        S_ISDIR(info.st_mode);
+}
+
+std::vector<std::string> listFolders()
+{
+    std::vector<std::string> folders;
+
+    DIR *dir = opendir(SAVE_DIR);
+
+    if (!dir)
+        return folders;
+
+    struct dirent *entry;
+
+    while ((entry = readdir(dir)) != NULL)
+    {
+        if (entry->d_name[0] != '.' && isFolder(entry->d_name))
+            folders.push_back(entry->d_name);
+    }
+
+    closedir(dir);
+
+    std::sort(folders.begin(), folders.end());
+
+    return folders;
+}
+
+// Toglie i caratteri non ammessi nei nomi sulla SD.
+std::string cleanName(const char *input)
+{
+    std::string name;
+
+    for (const char *c = input; *c; c++)
+    {
+        if ((unsigned char)*c < 32 || strchr("\\/:*?\"<>|", *c))
+            name += '_';
+        else
+            name += *c;
+    }
+
+    // Niente spazi o punti all'inizio, né alla fine.
+    size_t first = name.find_first_not_of(" .");
+
+    if (first == std::string::npos)
+        return "";
+
+    size_t last = name.find_last_not_of(" .");
+
+    return name.substr(first, last - first + 1);
+}
+
+// Primo nome set_loopN ancora libero.
+std::string defaultFolderName()
+{
+    for (int i = 1;; i++)
+    {
+        char name[32];
+        snprintf(name, sizeof(name), "set_loop%d", i);
+
+        struct stat info;
+
+        if (stat((std::string(SAVE_DIR "/") + name).c_str(), &info) != 0)
+            return name;
+    }
+}
+
+// Apre la tastiera e crea la cartella.
+// Ritorna il nome, oppure "" se annullato o in caso di errore.
+std::string createFolder()
+{
+    char input[MAX_NAME_BYTES] = "";
+
+    SwkbdState keyboard;
+    swkbdInit(&keyboard, SWKBD_TYPE_WESTERN, 2, MAX_NAME_CHARS);
+    swkbdSetHintText(&keyboard, "Nome cartella (vuoto = automatico)");
+
+    if (swkbdInputText(&keyboard, input, sizeof(input)) != SWKBD_BUTTON_CONFIRM)
+        return "";
+
+    std::string name = cleanName(input);
+
+    if (name.empty())
+        name = defaultFolderName();
+
+    mkdir("sdmc:/3ds", 0777);
+    mkdir(SAVE_DIR, 0777);
+    mkdir((std::string(SAVE_DIR "/") + name).c_str(), 0777);
+
+    return isFolder(name) ? name : "";
 }
 
 // ============================================================
@@ -1226,7 +1344,7 @@ int main()
             0;
 
         tracks[i].volume =
-            100;
+            DEFAULT_VOLUME;
 
         tracks[i].speedState =
             1;
@@ -1425,7 +1543,7 @@ int main()
         -1;
 
     int masterVolume =
-        100;
+        DEFAULT_VOLUME;
 
     float vuLevel =
         0.0f;
@@ -1450,10 +1568,19 @@ int main()
     u64 fileMessageTime =
         0;
 
-    bool slotUsed[NUM_SLOTS];
+    // Si riempie quando si apre una cartella.
+    bool slotUsed[NUM_SLOTS] = {false};
 
-    for (int i = 0; i < NUM_SLOTS; i++)
-        slotUsed[i] = slotExists(i);
+    // Home
+
+    std::vector<std::string> folders =
+        listFolders();
+
+    int selectedFolder =
+        0;
+
+    const char *homeMessage =
+        "";
 
     // ========================================================
     // MAIN LOOP
@@ -1491,38 +1618,61 @@ int main()
             !timerConfirmed)
         {
 
-            if (
-                kDown &
-                KEY_DUP)
+            int folderCount =
+                folders.size();
+
+            // SU/GIU: cartella (circolare)
+            if ((kDown & KEY_DUP) && folderCount > 0)
+                selectedFolder = (selectedFolder + folderCount - 1) % folderCount;
+
+            if ((kDown & KEY_DDOWN) && folderCount > 0)
+                selectedFolder = (selectedFolder + 1) % folderCount;
+
+            // SX/DX: durata
+            if ((kDown & KEY_DRIGHT) && selectedSeconds < MAX_SECONDS)
+                selectedSeconds++;
+
+            if ((kDown & KEY_DLEFT) && selectedSeconds > 1)
+                selectedSeconds--;
+
+            // Y: nuova cartella
+            if (kDown & KEY_Y)
             {
+                std::string name = createFolder();
 
-                if (
-                    selectedSeconds <
-                    MAX_SECONDS)
+                if (!name.empty())
                 {
+                    folders = listFolders();
 
-                    selectedSeconds++;
+                    for (size_t i = 0; i < folders.size(); i++)
+                    {
+                        if (folders[i] == name)
+                            selectedFolder = i;
+                    }
+
+                    homeMessage = "";
                 }
             }
 
-            if (
-                kDown &
-                KEY_DDOWN)
+            else if ((kDown & KEY_A) && folderCount == 0)
             {
-
-                if (
-                    selectedSeconds >
-                    1)
-                {
-
-                    selectedSeconds--;
-                }
+                homeMessage = "Premi Y per creare una cartella";
             }
 
-            if (
+            else if (
                 kDown &
                 KEY_A)
             {
+
+                currentFolder =
+                    folders[selectedFolder];
+
+                for (int i = 0; i < NUM_SLOTS; i++)
+                    slotUsed[i] = slotExists(i);
+
+                fileSlot = 0;
+                fileMessage = "";
+                homeMessage = "";
 
                 // IMPORTANTE:
                 //
@@ -1584,9 +1734,9 @@ int main()
                     int step = (kDown & KEY_DUP) ? -1 : 1;
 
                     if (fileFocus == FOCUS_ICONS)
-                        fileAction = clampValue(fileAction + step, FILE_SAVE, FILE_OPEN);
+                        fileAction = (fileAction + step + 3) % 3;
                     else
-                        fileSlot = clampValue(fileSlot + step, 0, NUM_SLOTS - 1);
+                        fileSlot = (fileSlot + step + NUM_SLOTS) % NUM_SLOTS;
 
                     waitingConfirm = false;
                 }
@@ -1594,7 +1744,27 @@ int main()
                 // B o sinistra: torna indietro di un passo.
                 if (kDown & (KEY_B | KEY_DLEFT))
                 {
+                    // Uscendo verso sinistra si arriva alla traccia 4.
+                    if (fileFocus == FOCUS_ICONS && (kDown & KEY_DLEFT))
+                        selectedTrack = NUM_TRACKS - 1;
+
                     fileFocus = (fileFocus == FOCUS_SLOTS) ? FOCUS_ICONS : FOCUS_TRACKS;
+                    waitingConfirm = false;
+                }
+
+                // Destra dalle icone: va direttamente ai loop, pronti da aprire.
+                else if ((kDown & KEY_DRIGHT) && fileFocus == FOCUS_ICONS)
+                {
+                    fileAction = FILE_OPEN;
+                    fileFocus = FOCUS_SLOTS;
+                    waitingConfirm = false;
+                }
+
+                // Destra dai loop: si ricomincia dalla traccia 1.
+                else if (kDown & KEY_DRIGHT)
+                {
+                    selectedTrack = 0;
+                    fileFocus = FOCUS_TRACKS;
                     waitingConfirm = false;
                 }
 
@@ -1627,11 +1797,11 @@ int main()
                                 memset(tracks[t].buffer, 0, MAX_BUF_SIZE);
                                 tracks[t].active = false;
                                 tracks[t].peak = 0;
-                                tracks[t].volume = 100;
+                                tracks[t].volume = DEFAULT_VOLUME;
                                 tracks[t].speedState = 1;
                             }
 
-                            masterVolume = 100;
+                            masterVolume = DEFAULT_VOLUME;
                             vuLevel = 0.0f;
                             selectedTrack = 0;
                             selectedControl = CONTROL_REC;
@@ -1764,7 +1934,7 @@ int main()
             else
             {
 
-                // TRACK
+                // TRACK (a sinistra della 1 c'è il pannello File)
 
                 if (
                     kDown &
@@ -1777,6 +1947,13 @@ int main()
                     {
 
                         selectedTrack--;
+                    }
+
+                    else
+                    {
+
+                        fileFocus =
+                            FOCUS_ICONS;
                     }
                 }
 
@@ -1801,22 +1978,15 @@ int main()
                     }
                 }
 
-                // CONTROLLO
+                // CONTROLLO (circolare: 4 voci)
 
                 if (
                     kDown &
                     KEY_DUP)
                 {
 
-                    if (
-                        selectedControl >
-                        CONTROL_REC)
-                    {
-
-                        selectedControl =
-                            (ControlType)(selectedControl -
-                                          1);
-                    }
+                    selectedControl =
+                        (ControlType)((selectedControl + 3) % 4);
                 }
 
                 if (
@@ -1824,15 +1994,8 @@ int main()
                     KEY_DDOWN)
                 {
 
-                    if (
-                        selectedControl <
-                        CONTROL_ERS)
-                    {
-
-                        selectedControl =
-                            (ControlType)(selectedControl +
-                                          1);
-                    }
+                    selectedControl =
+                        (ControlType)((selectedControl + 1) % 4);
                 }
 
                 // =================================================
@@ -2287,6 +2450,15 @@ int main()
                 waitingConfirm,
                 slotUsed);
 
+            // Cartella della sessione.
+            drawText(
+                textBuf,
+                currentFolder.c_str(),
+                262,
+                224,
+                0.4f,
+                C2D_Color32(200, 200, 200, 255));
+
             // Messaggio per 2 secondi.
             if (
                 osGetTime() - fileMessageTime <
@@ -2308,7 +2480,7 @@ int main()
 
             drawText(
                 textBuf,
-                "LOOPING STATION V95",
+                "LOOPING STATION V98",
                 88,
                 60,
                 0.75f,
@@ -2342,8 +2514,8 @@ int main()
 
             drawText(
                 textBuf,
-                "SU/GIU cambia - A conferma",
-                95,
+                "SU/GIU cartella   SX/DX durata",
+                80,
                 170,
                 0.45f,
 
@@ -2352,6 +2524,14 @@ int main()
                     200,
                     200,
                     255));
+
+            drawText(
+                textBuf,
+                "A apri cartella   Y nuova",
+                105,
+                195,
+                0.45f,
+                C2D_Color32(200, 200, 200, 255));
         }
 
         // ====================================================
@@ -2379,6 +2559,66 @@ int main()
 
                 isRecording,
                 recordingTrack);
+        }
+
+        else
+        {
+
+            // Schermo inferiore della home.
+            drawImage(
+                IMG_HOME_BG,
+                0,
+                0,
+                0.0f);
+
+            drawText(
+                textBuf,
+                folders.empty() ? "Nessuna cartella: premi Y" : "Cartelle",
+                20,
+                8,
+                0.55f,
+                C2D_Color32(255, 255, 255, 255));
+
+            // La lista scorre per tenere visibile la selezione.
+            int first =
+                selectedFolder < VISIBLE_FOLDERS
+                    ? 0
+                    : selectedFolder - VISIBLE_FOLDERS + 1;
+
+            for (
+                int row = 0;
+                row < VISIBLE_FOLDERS &&
+                first + row < (int)folders.size();
+                row++)
+            {
+
+                float y =
+                    32.0f + row * 21.0f;
+
+                if (first + row == selectedFolder)
+                {
+                    C2D_DrawRectSolid(
+                        14.0f, y - 1.0f, 0.4f,
+                        292.0f, 19.0f,
+                        C2D_Color32(255, 220, 120, 90));
+                }
+
+                drawText(
+                    textBuf,
+                    folders[first + row].c_str(),
+                    20,
+                    y,
+                    0.5f,
+                    C2D_Color32(230, 230, 230, 255));
+            }
+
+            drawText(
+                textBuf,
+                homeMessage,
+                20,
+                200,
+                0.45f,
+                C2D_Color32(255, 220, 120, 255));
         }
 
         C3D_FrameEnd(0);

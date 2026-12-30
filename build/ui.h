@@ -14,3 +14,4 @@
 #define ui_luce_rec_bottom_idx 10
 #define ui_selezione_quadrato_idx 11
 #define ui_selezione_save_idx 12
+#define ui_homebottom_bg_idx 13
